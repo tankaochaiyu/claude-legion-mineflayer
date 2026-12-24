@@ -1,54 +1,63 @@
-# Claude Legion V2
+# Claude Legion V3
 
 Ten autonomous Mineflayer survival bots for a Minecraft server.
 
 ## Requirements
 
-Node.js 18 or newer and dependencies installed with npm install. The server
-must accept the ten offline-mode bot usernames, with accounts already registered.
+- Node.js 18 or newer
+- Project dependencies installed with npm install
+- A Minecraft server that accepts the configured offline-mode usernames
+- Registered server accounts for Claude, Opus, Sonnet, Haiku, Atlas, Nova, Titan, Vega, Orion, and Aegis
 
 ## Start
 
     cd ~/claudemcbot
     npm start
 
-By default the bots connect to 127.0.0.1:25565 using protocol version 26.1.
-Use environment variables to change the server, protocol, or bot count:
+By default, all ten bots connect to 127.0.0.1:25565 using Minecraft protocol
+version 26.1. Configure the connection or bot count with environment variables:
 
     MC_HOST=127.0.0.1 MC_PORT=25565 MC_VERSION=26.1 BOTS=1 npm start
 
-Each connection sends /login using the default password 114514. Set MC_PASSWORD
-to override it; all accounts use the same password. Login prompts can trigger
-another attempt.
+Each bot sends /login with the default password 114514. Override the shared
+password with MC_PASSWORD:
 
     MC_PASSWORD='your-password' npm start
 
-Bots gather wood, make a wooden pickaxe to obtain stone, then make a stone
-pickaxe. They collect iron and diamond ore with the required pickaxe, smelt
-iron in their own furnace, and craft iron/diamond tools, swords and armor.
-They equip available armor automatically, explore and can dig staircases
-underground. There is no spawn-centered roaming limit.
+## Autonomous behavior
 
-Pathfinder digging is disabled; all bot mining checks for an appropriate
-harvesting tool. The world, loaded chunks, server borders, plugins, hazardous
-terrain and available resources affect where bots can reach and their progress.
+Bots gather wood and craft a wooden pickaxe before collecting stone for a stone
+pickaxe. They can mine iron and diamond ore with suitable pickaxes, smelt iron,
+and craft upgraded tools, weapons, and armor. Available armor is equipped
+automatically. Bots explore the world, gather resources, fight hostile mobs,
+and can mine stairways underground.
+
+Bots never mine poplar_log or cherry_log. Pathfinder movement only breaks
+blocks that the bot can harvest with its current tools. During emergency
+recovery, bots may hand-mine selected stone blocks to clear a nearby route.
+They will not use this exception for normal mining.
+
+When inventory space is low, bots store surplus items in nearby chests with
+available capacity. They can use partially filled chests and coordinate chest
+access with other bots in the same process. If nearby chests cannot hold the
+items, a bot can craft and place another chest with clear space above it.
+
+Movement recovery detects stalled navigation, releases controls, tries nearby
+routes, and can clear a short vertical escape path. Server borders, loaded
+chunks, terrain, and server rules still limit where a bot can travel.
+
+## Configuration
+
+| Variable | Default | Purpose |
+|---|---:|---|
+| MC_HOST | 127.0.0.1 | Minecraft server address |
+| MC_PORT | 25565 | Minecraft server port |
+| MC_VERSION | 26.1 | Minecraft protocol version |
+| BOTS | 10 | Number of bots to start, up to 10 |
+| MC_PASSWORD | 114514 | Shared server login password |
+| PATH_TICK_MS | 8 | Pathfinding work per search slice, from 1 to 15 |
+| MC_UNSTUCK_CMD | empty | Optional server command used during recovery |
 
 ## License
 
 MIT
-
-## Recovery and storage
-
-Movement attempts stop and release controls when progress stalls. The bot then
-tries nearby supported spaces, preferring dry ground, and changes direction if
-it cannot recover. Some terrain or server restrictions may still prevent escape.
-
-When inventory space is low or surplus accumulates, bots look for an unobstructed chest with room for their items; otherwise they craft and place a new one with air
-above it. They keep tools, armor, food, logs, crafting supplies and progression
-materials, and store surplus common blocks and other items. Bots coordinate
-chest use within the same process. Chests containing items are reused when they have free slots or compatible
-partial stacks; new chests are made if nearby chests cannot hold the surplus. Storage locations
-are not tracked after a restart, and items are not automatically retrieved.
-
-Bots do not dig poplar_log or cherry_log. Resource scans cache negative results
-briefly; PATH_TICK_MS controls each pathfinding search slice (1–15 ms, default 8).

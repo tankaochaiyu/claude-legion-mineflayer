@@ -309,6 +309,98 @@ async function climbOut (ctx) {
   return moved > 0
 }
 
+// Clear the ceiling one block at a time, then let pathfinder jump-place
+// scaffolding. Never excavate protected blocks or unsafe ceilings.
+async function towerEscape (ctx) {
+  const { bot } = ctx
+  const start = bot.entity.position.floored()
+  let climbed = 0
+  for (let i = 0; i < 6 && ctx.running && ctx.alive && !ctx.aborted; i++) {
+    if (nearestThreat(ctx, 10) || bot.entity.isInWater || bot.entity.isInLava) break
+    const feet = bot.entity.position.floored()
+    const floor = bot.blockAt(feet.offset(0, -1, 0))
+    const scaffold = bot.inventory.items().find(item => ctx.moves.scafoldingBlocks.includes(item.type))
+    if (!scaffold || !floor || floor.boundingBox !== 'block' || BAD_FLOOR.test(floor.name)) break
+    const ceilingPos = feet.offset(0, 2, 0)
+    const ceiling = bot.blockAt(ceilingPos)
+    if (!ceiling || /water|lava|sand|gravel|concrete_powder|anvil/.test(ceiling.name) ||
+        PROTECTED.test(ceiling.name) || FORBIDDEN_LOGS.has(ceiling.name)) break
+    if (ceiling.boundingBox === 'block') {
+      if (!safeRock(bot, ceilingPos) || !await digBlock(ctx, ceilingPos)) break
+    } else if (ceiling.boundingBox !== 'empty') break
+    const goal = new goals.GoalBlock(feet.x, feet.y + 1, feet.z)
+    if (!await goTo(ctx, goal, { ms: 10000, recovery: true, dig: false })) break
+    if (bot.entity.position.y < feet.y + 0.8) break
+    climbed++
+    tick(ctx)
+  }
+  stopMovement(ctx)
+  if (climbed) {
+    log(ctx.name, 'vertical recovery climbed ' + climbed + ' blocks')
+    ctx.stuckEvents = []
+    ctx.lastProgress = Date.now()
+    return true
+  }
+  log(ctx.name, 'vertical recovery unavailable; will retry another route')
+  return false
+}
+
+// Last-resort local escape. Only the named stone variants may be broken
+// without a harvesting pickaxe; ore and player-built/protected blocks remain protected.
+const EMERGENCY_STONE = new Set(['stone', 'cobblestone', 'deepslate', 'cobbled_deepslate', 'andesite', 'diorite', 'granite', 'tuff', 'blackstone'])
+async function emergencyEscape (ctx) {
+  const { bot } = ctx
+  const origin = bot.entity.position.floored()
+  const dirs = [[1, 0], [0, 1], [-1, 0], [0, -1]]
+  const start = Math.floor(Math.random() * dirs.length)
+  for (let k = 0; k < dirs.length && ctx.running && ctx.alive && !ctx.aborted; k++) {
+    if (nearestThreat(ctx, 10) || bot.entity.isInLava) break
+    const [dx, dz] = dirs[(start + k) % dirs.length]
+    const feet = bot.entity.position.floored()
+    if (feet.distanceTo(origin) > 2) return true
+    const dest = feet.offset(dx, 0, dz)
+    const support = bot.blockAt(dest.offset(0, -1, 0))
+    if (!support || support.boundingBox !== 'block' || BAD_FLOOR.test(support.name)) continue
+    let blocked = false
+    for (const pos of [dest.offset(0, 1, 0), dest]) {
+      if (!ctx.running || !ctx.alive || ctx.aborted || nearestThreat(ctx, 10)) { blocked = true; break }
+      let block = bot.blockAt(pos)
+      if (!block || BAD_FLOOR.test(block.name) || PROTECTED.test(block.name) || FORBIDDEN_LOGS.has(block.name)) { blocked = true; break }
+      if (block.boundingBox === 'empty') continue
+      if (block.boundingBox !== 'block' || !EMERGENCY_STONE.has(block.name) ||
+          !safeRock(bot, pos) || !bot.canDigBlock(block)) { blocked = true; break }
+      try {
+        const tool = bot.pathfinder.bestHarvestTool(block)
+        if (tool && tool.name.endsWith('_pickaxe') && block.canHarvest(tool.type)) {
+          await bot.equip(tool, 'hand')
+        } else if (bot.heldItem) {
+          await bot.unequip('hand')
+        }
+        block = bot.blockAt(pos)
+        if (!block || !EMERGENCY_STONE.has(block.name) || !safeRock(bot, pos) || !bot.canDigBlock(block)) { blocked = true; break }
+        ctx.emergencyDigKey = posKey(pos)
+        log(ctx.name, 'emergency clearing ' + block.name + ' at ' + ctx.emergencyDigKey)
+        await bot.dig(block, true)
+        tick(ctx)
+      } catch (err) {
+        log(ctx.name, 'emergency clearing failed: ' + err.message)
+        blocked = true
+      } finally {
+        ctx.emergencyDigKey = null
+      }
+      if (blocked) break
+    }
+    if (!blocked && await goTo(ctx, new goals.GoalBlock(dest.x, dest.y, dest.z),
+      { ms: 8000, recovery: true, dig: false })) {
+      ctx.stuckEvents = []
+      ctx.lastProgress = Date.now()
+      return true
+    }
+  }
+  stopMovement(ctx)
+  return false
+}
+
 // Escalating recovery, driven by how often navigation failed in the last 5 minutes.
 async function recover (ctx) {
   const { bot } = ctx
@@ -328,15 +420,15 @@ async function recover (ctx) {
     if (await hop(ctx, 14)) return
     return jiggle(ctx)
   }
+  if (await emergencyEscape(ctx)) return
+  if (await towerEscape(ctx)) return
+  turn(ctx)
   ctx.stuckEvents = []
   if (CONFIG.unstuckCommand) {
     log(ctx.name, 'sending unstuck command')
     try { bot.chat(CONFIG.unstuckCommand) } catch {}
-    await sleep(3000)
-    return
   }
-  log(ctx.name, 'still stuck, reconnecting')
-  try { bot.quit('stuck reset') } catch {}
+  await sleep(3000)
 }
 
 // Drowning and lava: swim up, leave the liquid, then carry on.
@@ -749,14 +841,27 @@ async function mineAt (ctx, p) {
 }
 
 async function openWithTimeout (ctx, open) {
+  // Mineflayer's openBlock listener cannot be cancelled. Do not start another
+  // open while a timed-out request remains pending; close any late window.
+  if (ctx.pendingOpen) throw new Error('waiting for a previous container response')
   let timer
+  let expired = false
+  const pending = Promise.resolve().then(open)
+  ctx.pendingOpen = pending
+  pending.then(window => {
+    if (expired && window) {
+      try { window.close() } catch {}
+    }
+  }, () => {}).finally(() => {
+    if (ctx.pendingOpen === pending) ctx.pendingOpen = null
+  })
   try {
     return await Promise.race([
-      open(),
+      pending,
       new Promise((resolve, reject) => {
         timer = setTimeout(() => {
-          reject(new Error('container open timed out; reconnecting'))
-          if (ctx.running) ctx.bot.quit('container interaction timed out')
+          expired = true
+          reject(new Error('container open timed out'))
         }, 12000)
       })
     ])
@@ -1054,7 +1159,10 @@ async function step (ctx) {
   if (warden) return fleeFrom(ctx, warden, 30, 6000)
   const threat = nearestThreat(ctx)
   if (threat) return fight(ctx, threat)
-  if (ctx.needsRecovery) return recover(ctx)
+  if (ctx.needsRecovery) {
+    ctx.recovering = true
+    try { return await recover(ctx) } finally { ctx.recovering = false }
+  }
   if (await eat(ctx)) return
   if (await storeItems(ctx)) return
   const drop = nearestDrop(ctx)
@@ -1092,7 +1200,7 @@ async function step (ctx) {
   await exploreFrontier(ctx, { radius: ctx.underground ? 26 : CONFIG.exploreDistance })
 }
 
-// Each decision runs under a hard time limit; repeated failures trigger a reconnect.
+// Abort timed-out decisions, and wait for the old task before starting another.
 async function brain (ctx) {
   while (ctx.running) {
     if (!ctx.alive) { await sleep(500); continue }
@@ -1107,7 +1215,8 @@ async function brain (ctx) {
       stopMovement(ctx)
       try { ctx.bot.stopDigging() } catch {}
       log(ctx.name, 'decision timed out, aborting it')
-      await Promise.race([task, sleep(8000)])
+      ctx.needsRecovery = true
+      await task
       ctx.failures++
     } else if (result) {
       ctx.failures++
@@ -1118,10 +1227,10 @@ async function brain (ctx) {
       ctx.failures = 0
     }
     if (ctx.failures >= 8) {
-      log(ctx.name, 'too many consecutive failures, reconnecting')
+      log(ctx.name, 'too many consecutive failures, trying recovery')
       ctx.failures = 0
-      try { ctx.bot.quit('too many failures') } catch {}
-      return
+      if (ctx.alive && ctx.bot.entity) noteStuck(ctx, false)
+      await sleep(3000)
     }
     await sleep(150)
   }
@@ -1270,15 +1379,15 @@ function createBot (name) {
         ctx.anchor = p.clone()
         ctx.seenActions = ctx.actions
         ctx.lastProgress = now
-      } else if (now - ctx.lastProgress > CONFIG.idleStuckMs) {
+      } else if (!ctx.recovering && now - ctx.lastProgress > CONFIG.idleStuckMs) {
         ctx.lastProgress = now
         log(name, 'no progress for a minute, recovering')
         noteStuck(ctx, false)
         ctx.aborted = true // lets the current task bail out
       }
-      if (now - ctx.lastTick > 30000) {
-        log(name, 'connection stalled, reconnecting')
-        try { bot.quit('stalled') } catch {}
+      if (now - ctx.lastTick > 30000 && now - (ctx.lastTickWarning || 0) > 60000) {
+        ctx.lastTickWarning = now
+        log(name, 'physics ticks absent; waiting for client physics to resume')
       }
     }, 2000)
   })
@@ -1287,7 +1396,7 @@ function createBot (name) {
     ctx.lastTick = Date.now()
     // Hard guard: stop any dig that would be done without a tool able to harvest the block.
     const b = bot.targetDigBlock
-    if (b && b.harvestTools && !b.canHarvest(bot.heldItem ? bot.heldItem.type : null)) {
+    if (b && b.harvestTools && !(ctx.emergencyDigKey === posKey(b.position) && EMERGENCY_STONE.has(b.name)) && !b.canHarvest(bot.heldItem ? bot.heldItem.type : null)) {
       try { bot.stopDigging() } catch {}
       skip(ctx, posKey(b.position), 60000)
       ctx.toolSig = null
