@@ -1,4 +1,4 @@
-# Claude Legion V3
+# Claude Legion V4
 
 Ten autonomous Mineflayer survival bots for a Minecraft server.
 
@@ -61,3 +61,23 @@ chunks, terrain, and server rules still limit where a bot can travel.
 ## License
 
 MIT
+
+## Supplies and enchanting
+
+Bots can harvest mature wheat, replant with available seeds, and craft bread.
+They try to craft replacement iron or diamond gear when the existing item is
+80 percent worn, subject to available materials.
+
+Sugar cane is harvested above its bottom block and replanted beside water.
+Paper crafting requires at least 16 cane plants nearby and at least 11 cane
+in inventory, leaving at least 8 after crafting. Bots can craft books when
+leather is available, collect lapis, look for accessible obsidian with a
+diamond pickaxe, make an enchanting table and bookshelves, and enchant
+eligible inventory items when enough experience and lapis are available.
+
+The first chest placed by a bot becomes a shared base, saved in the local
+ignored file .legion-base.json. Bots within 128 blocks may periodically try to
+return to it and can deposit surplus or withdraw limited supplies from nearby
+chests. The saved location is local to this server and can be removed to choose
+a new base. Bots still need to find materials and reachable paths; base travel,
+food production, and enchanting depend on available resources and conditions.
