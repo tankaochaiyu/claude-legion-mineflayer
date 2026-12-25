@@ -1,4 +1,4 @@
-# Claude Legion V4
+# Claude Legion V5
 
 Ten autonomous Mineflayer survival bots for a Minecraft server.
 
@@ -64,11 +64,15 @@ MIT
 
 ## Supplies and enchanting
 
-Bots can harvest mature wheat, replant with available seeds, and craft bread.
-They try to craft replacement iron or diamond gear when the existing item is
-80 percent worn, subject to available materials.
+Bots can harvest recorded bot-grown mature wheat, replant with available seeds,
+and craft bread. They hunt nearby cows when leather or food is scarce. They try
+to craft replacement equipment when an item is 80 percent worn, subject to
+available materials and crafting cooldowns.
 
 Sugar cane is harvested above its bottom block and replanted beside water.
+Bot-planted cane roots are recorded in the ignored file .legion-farms.json.
+Unmarked cane is left alone near obvious buildings and dense rows; Minecraft
+does not expose crop ownership, so this heuristic cannot identify every farm.
 Paper crafting requires at least 16 cane plants nearby and at least 11 cane
 in inventory, leaving at least 8 after crafting. Bots can craft books when
 leather is available, collect lapis, look for accessible obsidian with a
@@ -81,3 +85,15 @@ return to it and can deposit surplus or withdraw limited supplies from nearby
 chests. The saved location is local to this server and can be removed to choose
 a new base. Bots still need to find materials and reachable paths; base travel,
 food production, and enchanting depend on available resources and conditions.
+
+## Recovery and chest access
+
+Bots coordinate container access within the process. If a container is gone,
+unreachable, or fails to open, they skip it and can later use another one.
+A window operation that cannot safely be cancelled may reset the affected
+connection; retries are delayed to avoid repeated failures. Bot-owned base and
+farm records stay on the server and are ignored by Git.
+
+Emergency recovery may hand-mine selected natural stone blocks when no usable
+pickaxe is available. Normal mining still requires a suitable tool. Players'
+structures and crops cannot be identified perfectly from block data.
