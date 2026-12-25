@@ -271,6 +271,7 @@ async function goTo (ctx, goal, { ms = 20000, interruptible = true, recovery = f
   let best = measure()
   let anchor = bot.entity.position.clone()
   let lastProgress = Date.now()
+  let lastGoalProgress = lastProgress
   const cancel = () => { if (!cancelled) { cancelled = true; stopMovement(ctx) } }
   const timer = setTimeout(cancel, ms)
   const watch = setInterval(() => {
@@ -278,10 +279,18 @@ async function goTo (ctx, goal, { ms = 20000, interruptible = true, recovery = f
     const now = Date.now()
     const p = bot.entity.position
     const h = measure()
-    if (p.distanceTo(anchor) >= 1.5) { anchor = p.clone(); lastProgress = now }
-    if (h !== null && best !== null && h < best - 0.6) { best = h; lastProgress = now }
-    if (bot.targetDigBlock) lastProgress = now
-    if (now - lastProgress > CONFIG.stuckMs) { stuck = true; cancel() }
+    // A detour may move away from the goal, but a back-and-forth loop
+    // must not reset the clock just by crossing the same short distance.
+    if (p.distanceTo(anchor) >= 6) { anchor = p.clone(); lastProgress = now }
+    if (h !== null && best !== null && h < best - 0.6) {
+      best = h
+      anchor = p.clone()
+      lastProgress = now
+      lastGoalProgress = now
+    }
+    if (bot.targetDigBlock) { lastProgress = now; lastGoalProgress = now; anchor = p.clone() }
+    if (now - lastProgress > Math.max(CONFIG.stuckMs, 20000) ||
+        (h !== null && now - lastGoalProgress > 45000)) { stuck = true; cancel() }
   }, 400)
   try {
     await bot.pathfinder.goto(goal)
@@ -319,10 +328,11 @@ async function fleeFrom (ctx, from, dist, ms = 3000) {
   const { bot } = ctx
   const me = bot.entity.position
   const base = Math.atan2(me.z - from.position.z, me.x - from.position.x)
-  for (const off of [0]) {
+  for (const off of [0, 0.8, -0.8, 1.6, -1.6]) {
     const a = base + off
     const spot = settle(bot, new Vec3(Math.floor(me.x + Math.cos(a) * dist), Math.floor(me.y), Math.floor(me.z + Math.sin(a) * dist)))
     if (spot && await goTo(ctx, new goals.GoalBlock(spot.x, spot.y, spot.z), { ms, interruptible: false, recovery: true })) return true
+    if (!ctx.alive || ctx.aborted || !bot.entities[from.id]) return false
   }
   return false
 }
@@ -468,6 +478,12 @@ async function recover (ctx) {
     if (await hop(ctx, 14)) return
     return jiggle(ctx)
   }
+  if (skipped(ctx, 'hard-recovery')) {
+    turn(ctx)
+    await sleep(3000)
+    return
+  }
+  skip(ctx, 'hard-recovery', 90000)
   if (await emergencyEscape(ctx)) return
   if (await towerEscape(ctx)) return
   turn(ctx)
@@ -615,6 +631,7 @@ async function collect (ctx, drop) {
 // Never dig a block that requires a tool unless that tool can harvest it.
 async function digBlock (ctx, pos) {
   const { bot } = ctx
+  ctx.moveInterrupted = false
   let block = bot.blockAt(pos)
   if (!block || block.boundingBox !== 'block' || (PROTECTED.test(block.name) || FORBIDDEN_LOGS.has(block.name))) return false
   if (!bot.canDigBlock(block)) {
@@ -1164,6 +1181,7 @@ async function storeItems (ctx) {
   if (free > 7 && plan.length < 8) return false
   let pos = null
   let lockedKeys = []
+  let unavailable = false
   const chestId = bot.registry.blocksByName.chest?.id
   if (chestId == null) return false
   const nearby = bot.findBlocks({ matching: chestId, maxDistance: 16, count: 40 })
@@ -1171,13 +1189,17 @@ async function storeItems (ctx) {
     const key = posKey(p)
     if (skipped(ctx, 'chest:' + key) || !chestClear(bot, p)) continue
     const keys = chestPositions(bot, p).map(posKey)
-    if (keys.some(k => squad.chestLocks.has(k))) continue
+    if (keys.some(k => squad.chestLocks.has(k))) { unavailable = true; continue }
     for (const k of keys) squad.chestLocks.set(k, ctx.name)
     lockedKeys = keys
     let window
     try {
       if (bot.entity.position.distanceTo(p) > 3.5 &&
-          !await goTo(ctx, new goals.GoalNear(p.x, p.y, p.z, 2), { ms: 12000 })) continue
+          !await goTo(ctx, new goals.GoalNear(p.x, p.y, p.z, 2), { ms: 12000 })) {
+        unavailable = true
+        if (ctx.moveInterrupted) return false
+        continue
+      }
       if (!chestClear(bot, p)) { skip(ctx, 'chest:' + key, 60000); continue }
       window = await openWithTimeout(ctx, () => bot.openContainer(bot.blockAt(p)), p)
       if (plan.some(entry => chestCapacity(window, entry.item) > 0)) { pos = p; break }
@@ -1195,6 +1217,7 @@ async function storeItems (ctx) {
     }
   }
   if (!pos) {
+    if (ctx.aborted || nearestThreat(ctx, 10) || unavailable) { skip(ctx, 'storage', 10000); return false }
     if (!findItem(bot, ['chest'])) {
       if (!await craftAtTable(ctx, 'chest')) {
         if (await makePlanks(ctx)) return true
@@ -1351,7 +1374,8 @@ async function takeSupplies (ctx) {
   if (!wants.length || !bot.registry.blocksByName.chest) return false
   const nearby = bot.findBlocks({ matching: bot.registry.blocksByName.chest.id, maxDistance: 12, count: 12 })
   for (const p of nearby) {
-    if (!chestClear(bot, p) || !ctx.alive || ctx.aborted) continue
+    if (!ctx.alive || ctx.aborted || nearestThreat(ctx, 12)) return false
+    if (!chestClear(bot, p)) continue
     const keys = chestPositions(bot, p).map(posKey)
     if (keys.some(k => squad.chestLocks.has(k))) continue
     for (const k of keys) squad.chestLocks.set(k, ctx.name)
@@ -1469,6 +1493,7 @@ async function buildBookshelves (ctx) {
     if (amount(bot, 'book') < 3 || !await craftAtTable(ctx, 'bookshelf')) return false
   }
   for (const q of positions) {
+    if (!ctx.alive || ctx.aborted || nearestThreat(ctx, 12)) return false
     const space = bot.blockAt(q), support = bot.blockAt(q.offset(0, -1, 0))
     const gap = bot.blockAt(p.offset(Math.trunc((q.x - p.x) / 2), q.y - p.y, Math.trunc((q.z - p.z) / 2)))
     if (!space || !support || !gap || space.name !== 'air' || support.boundingBox !== 'block' || gap.name !== 'air') continue
@@ -1649,8 +1674,10 @@ async function step (ctx) {
   if (needWood) {
     const tree = resourceScan(ctx, 'tree', () => findTree(ctx))
     if (tree) return chopTree(ctx, tree)
-    if (ctx.underground || !hasPick(bot, 'stone') || (amount(bot, 'stick') < 2 && underRoof(bot))) {
-      if (amount(bot, 'stick') < 2 && underRoof(bot)) ctx.underground = true
+    // Travel to the surface only when wood is actually needed for tools.
+    if (amount(bot, 'stick') < 4 && count(bot, isLog) === 0 && count(bot, isPlank) < 2 &&
+        (ctx.underground || !hasPick(bot, 'stone') || underRoof(bot))) {
+      if (underRoof(bot)) ctx.underground = true
       await seekSurface(ctx)
       return
     }
@@ -1714,6 +1741,7 @@ async function brain (ctx) {
       }
       ctx.failures++
     } else if (result) {
+      if (ctx.aborted || !ctx.alive) continue
       ctx.failures++
       log(ctx.name, `task failed: ${result.stack || result.message || result}`)
       stopMovement(ctx)
@@ -1800,7 +1828,7 @@ function setupAutoLogin (bot, name, ctx) {
   bot.on('messagestr', (message, position) => {
     if (position === 'chat' || loggedIn) return
     const msg = message.toLowerCase()
-    if (/successfully logged in|login successful|logged-in due|already logged in|already logged|已成功登录|成功登录|已经登录|你已经登陆过/.test(msg)) {
+    if (/successfully logged in|successful login|login successful|logged-in due|already logged in|already logged|已成功登录|成功登录|已经登录|你已经登陆过/.test(msg)) {
       loggedIn = true
       ctx.authWaitUntil = 0
       return
@@ -1872,7 +1900,7 @@ function createBot (name) {
       if (!ctx.alive || !bot.entity) return
       const now = Date.now()
       const p = bot.entity.position
-      if (now < ctx.authWaitUntil || p.distanceTo(ctx.anchor) >= 2 || ctx.actions !== ctx.seenActions) {
+      if (now < ctx.authWaitUntil || p.distanceTo(ctx.anchor) >= 6 || ctx.actions !== ctx.seenActions) {
         ctx.anchor = p.clone()
         ctx.seenActions = ctx.actions
         ctx.lastProgress = now
@@ -1917,6 +1945,13 @@ function createBot (name) {
   })
   bot.on('death', () => {
     ctx.alive = false
+    ctx.aborted = true
+    ctx.recoveryLevel = 0
+    ctx.stuckEvents = []
+    ctx.stuckAnchor = null
+    ctx.abortSince = 0
+    for (const key of recentEquipmentCrafts.keys()) if (key.startsWith(name + ':')) recentEquipmentCrafts.delete(key)
+    try { bot.stopDigging() } catch {}
     ctx.furnacePos = null
     ctx.smelting = null
     ctx.needsRecovery = false
