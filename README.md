@@ -16,7 +16,7 @@
   <img src="https://cdn.jsdelivr.net/gh/devicons/devicon@2.16.0/icons/apple/apple-original.svg" width="36" alt="macOS">
 </p>
 
-Ten autonomous Mineflayer survival bots for a Minecraft Java server: Claude, Opus, Sonnet, Haiku, Atlas, Nova, Titan, Vega, Orion and Aegis. They never attack players awa
+Ten autonomous Mineflayer survival bots for a Minecraft Java server: Claude, Opus, Sonnet, Haiku, Atlas, Nova, Titan, Vega, Orion and Aegis. They attack players only when ordered by the configured owner.
 
 ## Contents
 
@@ -43,6 +43,15 @@ Ten autonomous Mineflayer survival bots for a Minecraft Java server: Claude, Opu
 | Storage | Stores surplus in chests and remembers a shared base |
 | Extras | Grows sugar cane, builds bookshelves, enchants gear when resources allow |
 | Recovery | Detects stalled movement, tries new routes, reconnects when an action hangs |
+
+## Player commands
+
+Only `rainyxin` can issue commands in normal public chat:
+
+- `claude kill <player>`: all connected bots prioritize the named player and share sightings.
+- `claude stop`: cancel the current attack order.
+
+The bots resume normal tasks when the target dies or the order is cancelled. They cannot see players outside loaded entities or across dimensions; they explore and use recent sightings while searching. The server must enforce ownership of the `rainyxin` account for the name-based authorization to be reliable.
 
 ## What you need
 

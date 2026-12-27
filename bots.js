@@ -1,5 +1,5 @@
 'use strict'
-// Claude Legion V5: 10 autonomous Mineflayer survival bots. They never attack players.
+// Claude Legion V5: 10 autonomous Mineflayer survival bots with owner-controlled PvP.
 
 const mineflayer = require('mineflayer')
 const { pathfinder, Movements, goals } = require('mineflayer-pathfinder')
@@ -78,7 +78,8 @@ const BASE_FILE = path.join(__dirname, '.legion-base.json')
 const FARM_FILE = path.join(__dirname, '.legion-farms.json')
 const recentEquipmentCrafts = new Map()
 const recentWindowFailures = new Map()
-const squad = { alert: null, claims: new Map(), chestLocks: new Map(), stations: new Map(), containerCooldown: new Map(), farms: new Set(), base: null }
+const controllers = new Set()
+const squad = { target: null, alert: null, claims: new Map(), chestLocks: new Map(), stations: new Map(), containerCooldown: new Map(), farms: new Set(), base: null }
 try {
   const saved = JSON.parse(fs.readFileSync(FARM_FILE, 'utf8'))
   if (Array.isArray(saved)) for (const key of saved.slice(-10000)) if (typeof key === 'string') squad.farms.add(key)
@@ -611,6 +612,88 @@ async function fight (ctx, target) {
     bot.removeListener('entityHurt', onHurt)
     stopMovement(ctx)
   }
+}
+
+// The command is shared across reconnects; each bot contributes sightings when the
+// target is within its loaded entity range. Never infer a death from an unload.
+function stopCommandedTasks () {
+  for (const ctx of controllers) {
+    ctx.aborted = true
+    try { stopMovement(ctx) } catch {}
+    try { ctx.bot.stopDigging() } catch {}
+  }
+}
+function clearPlayerTarget (reason) {
+  if (!squad.target) return
+  log('command', `${reason}: ${squad.target.name}`)
+  squad.target = null
+  stopCommandedTasks()
+}
+function setupCommands (ctx) {
+  const { bot } = ctx
+  bot.on('chat', (username, message) => {
+    if (username !== 'rainyxin') return
+    if (/^claude\s+stop\s*$/i.test(message)) {
+      clearPlayerTarget('attack cancelled')
+      return
+    }
+    const match = /^claude\s+kill\s+([A-Za-z0-9_]{1,16})\s*$/i.exec(message)
+    if (!match) return
+    const name = match[1]
+    if (name.toLowerCase() === 'rainyxin' || CONFIG.names.some(n => n.toLowerCase() === name.toLowerCase())) return
+    // Each bot receives the same chat event; do not repeatedly interrupt the squad.
+    if (squad.target && squad.target.name.toLowerCase() === name.toLowerCase() && Date.now() - squad.target.issuedAt < 3000) return
+    squad.target = { name, issuedAt: Date.now(), sighting: null }
+    log('command', `attack ordered by ${username}: ${name}`)
+    stopCommandedTasks()
+  })
+  bot.on('entityDead', entity => {
+    if (squad.target && entity.type === 'player' && entity.username &&
+        entity.username.toLowerCase() === squad.target.name.toLowerCase()) clearPlayerTarget('target died')
+  })
+}
+async function pursuePlayer (ctx, order) {
+  const { bot } = ctx
+  const player = Object.values(bot.players).find(p => p.username && p.username.toLowerCase() === order.name.toLowerCase())
+  const target = player && player.entity
+  if (target && target.position) {
+    order.sighting = { pos: target.position.clone(), dimension: bot.game.dimension, time: Date.now() }
+    const started = Date.now()
+    let lastProgress = started, anchor = bot.entity.position.clone(), nextAttack = 0
+    try {
+      ctx.moves.canDig = false
+      bot.pathfinder.setGoal(new goals.GoalFollow(target, 2), true)
+      while (ctx.running && ctx.alive && !ctx.aborted && squad.target === order && Date.now() - started < 20000) {
+        const current = bot.players[player.username]?.entity
+        if (!current || current.id !== target.id || !current.position) break
+        order.sighting = { pos: current.position.clone(), dimension: bot.game.dimension, time: Date.now() }
+        const dist = bot.entity.position.distanceTo(current.position)
+        if (bot.entity.position.distanceTo(anchor) >= 3) { anchor = bot.entity.position.clone(); lastProgress = Date.now() }
+        if (dist <= 3.1 && visibleEntity(bot, current) && Date.now() >= nextAttack) {
+          await equipWeapon(bot)
+          if (ctx.aborted || squad.target !== order) break
+          await bot.lookAt(current.position.offset(0, (current.height || 1.8) * 0.8, 0), true)
+          if (ctx.aborted || squad.target !== order || bot.players[player.username]?.entity?.id !== current.id) break
+          bot.attack(current)
+          tick(ctx)
+          nextAttack = Date.now() + cooldown(bot)
+          lastProgress = Date.now()
+        }
+        if (Date.now() - lastProgress > 12000) { noteStuck(ctx, false); break }
+        await sleep(150)
+      }
+    } finally { ctx.moves.canDig = true; stopMovement(ctx) }
+    return true
+  }
+  const sighting = order.sighting
+  if (sighting && sighting.dimension === bot.game.dimension && Date.now() - sighting.time < 120000 &&
+      bot.entity.position.distanceTo(sighting.pos) > 8) {
+    await goTo(ctx, new goals.GoalNear(sighting.pos.x, sighting.pos.y, sighting.pos.z, 5), { ms: 20000, dig: false })
+    return true
+  }
+  // No global player coordinates exist on the client; explore until a bot sees them.
+  await exploreFrontier(ctx, { radius: CONFIG.exploreDistance })
+  return true
 }
 
 // ---------- gathering ----------
@@ -1637,6 +1720,14 @@ async function step (ctx) {
   if (await hazards(ctx)) return
   const warden = bot.nearestEntity(e => e.name === 'warden' && e.position.distanceTo(bot.entity.position) < 24)
   if (warden) return fleeFrom(ctx, warden, 30, 6000)
+  if (squad.target) {
+    if (ctx.needsRecovery) {
+      ctx.recovering = true
+      try { return await recover(ctx) } finally { ctx.recovering = false }
+    }
+    if (bot.health <= 7 && await eat(ctx)) return
+    return pursuePlayer(ctx, squad.target)
+  }
   const threat = nearestThreat(ctx)
   if (threat) return fight(ctx, threat)
   const alert = squad.alert
@@ -1883,6 +1974,8 @@ function createBot (name) {
     lastTick: Date.now(),
     lastProgress: Date.now()
   }
+  controllers.add(ctx)
+  setupCommands(ctx)
   setupAutoLogin(bot, name, ctx)
 
   ctx.connectTimer = setTimeout(() => {
@@ -1964,6 +2057,7 @@ function createBot (name) {
     if (!ctx.spawned) setTimeout(() => { if (ctx.running) { try { bot.end('connection error') } catch {} } }, 3000)
   })
   bot.once('end', reason => {
+    controllers.delete(ctx)
     ctx.running = false
     ctx.alive = false
     clearTimeout(ctx.connectTimer)
